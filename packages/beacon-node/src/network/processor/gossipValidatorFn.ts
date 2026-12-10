@@ -149,6 +149,7 @@ export function getGossipValidatorBatchFn(
 
       return results.map((e, i) => {
         if (e == null) {
+          metrics?.networkProcessor.gossipValidationAccept.inc({topic: type});
           return TopicValidatorResult.Accept;
         }
 
