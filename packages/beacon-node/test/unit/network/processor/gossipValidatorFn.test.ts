@@ -7,20 +7,27 @@ import {ForkName} from "@lodestar/params";
 import {ssz} from "@lodestar/types";
 import {BlsSingleThreadVerifier} from "../../../../src/chain/bls/singleThread.js";
 import {
+  AttestationError,
   AttestationErrorCode,
   BlockErrorCode,
+  GossipAction,
   GossipErrorCode,
   VoluntaryExitErrorCode,
 } from "../../../../src/chain/errors/index.js";
 import {ChainEvent, ChainEventEmitter, IBeaconChain} from "../../../../src/chain/index.js";
 import {SeenBlockProposers} from "../../../../src/chain/seenCache/seenBlockProposers.js";
+import {Metrics} from "../../../../src/metrics/index.js";
 import {INetworkCore} from "../../../../src/network/core/index.js";
 import {NetworkEventBus} from "../../../../src/network/events.js";
-import {GossipType} from "../../../../src/network/gossip/interface.js";
+import {GossipHandlers, GossipType} from "../../../../src/network/gossip/interface.js";
 import {PeerAction} from "../../../../src/network/peers/index.js";
 import {AggregatorTracker} from "../../../../src/network/processor/aggregatorTracker.js";
 import {getGossipHandlers} from "../../../../src/network/processor/gossipHandlers.js";
-import {getGossipValidatorFn, rejectPeerAction} from "../../../../src/network/processor/gossipValidatorFn.js";
+import {
+  getGossipValidatorBatchFn,
+  getGossipValidatorFn,
+  rejectPeerAction,
+} from "../../../../src/network/processor/gossipValidatorFn.js";
 import {ClockStopped} from "../../../mocks/clock.js";
 import {getMockedLogger} from "../../../mocks/loggerMock.js";
 import {getMockedBeaconChain} from "../../../mocks/mockedBeaconChain.js";
@@ -46,6 +53,49 @@ describe("rejectPeerAction", () => {
     [GossipType.voluntary_exit, VoluntaryExitErrorCode.INVALID_SIGNATURE],
   ] as const)("preserves fatal signature penalties on %s", (type, code) => {
     expect(rejectPeerAction(type, code)).toBe(PeerAction.Fatal);
+  });
+});
+
+describe("batch gossip validation metrics", () => {
+  it("counts each accepted message of a batch by topic", async () => {
+    const networkProcessor = {
+      gossipValidationAccept: {inc: vi.fn()},
+      gossipValidationIgnore: {inc: vi.fn()},
+      gossipAttestationIgnoreByReason: {inc: vi.fn()},
+    };
+    const ignore = new AttestationError(GossipAction.IGNORE, {
+      code: AttestationErrorCode.ATTESTATION_ALREADY_KNOWN,
+      targetEpoch: 0,
+      validatorIndex: 0,
+    });
+    const handlers = {[GossipType.beacon_attestation]: async () => [null, null, ignore]};
+    const validator = getGossipValidatorBatchFn(
+      handlers as unknown as GossipHandlers,
+      {
+        config: createBeaconConfig(defaultConfig, new Uint8Array(32)),
+        logger: getMockedLogger(),
+        metrics: {networkProcessor} as unknown as Metrics,
+        core: {} as unknown as INetworkCore,
+      },
+      vi.fn()
+    );
+    const message = {
+      topic: {type: GossipType.beacon_attestation, boundary: {fork: ForkName.electra, epoch: 0}, subnet: 0},
+      msg: {type: "unsigned", topic: GossipType.beacon_attestation, data: new Uint8Array()},
+      propagationSource: "16Uiu2HAmBatchPeer",
+      clientAgent: "test",
+      clientVersion: "test",
+      seenTimestampSec: 0,
+      msgSlot: 0,
+    } as const;
+
+    expect(await validator([message, message, message])).toEqual([
+      TopicValidatorResult.Accept,
+      TopicValidatorResult.Accept,
+      TopicValidatorResult.Ignore,
+    ]);
+    const topic = {topic: GossipType.beacon_attestation};
+    expect(networkProcessor.gossipValidationAccept.inc.mock.calls).toEqual([[topic], [topic]]);
   });
 });
 
